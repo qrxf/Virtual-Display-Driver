@@ -65,7 +65,7 @@ def cursor():
 def measure(t, xy, end=None, name='measurement'):
     """Exercise the unmodified public pointer API. Sample focus and cursor independently."""
     io = Windows()
-    ptr = Pointer(io,t)
+    ptr = Pointer(io, t, fl_enabled=True, visible_menu=True)
     fg, mouse = io.foreground(), cursor()
     print("start", name, "target", t.kind, "foreground", identity(fg)[2], "cursor", mouse)
     if not fg or identity(fg)[0] == t.pid:
@@ -87,7 +87,11 @@ def measure(t, xy, end=None, name='measurement'):
         token, size, image = ptr.capture()
         (out/(name+'-before.png')).write_bytes(image)
         print("hit", io.hit(t, xy).kind, xy, end, size)
-        if end is None:
+        if name.startswith("view"):
+            ptr.fl(token,'view',view=name[5:])
+        elif name.startswith("volume"):
+            ptr.fl(token,'volume',x=xy[0],y=xy[1],track='Insert 1',db=-6)
+        elif end is None:
             ptr.act(token,"click",*xy)
         else:
             ptr.act(token,"drag",*xy,*end,duration_ms=930)
@@ -172,89 +176,76 @@ def prepare(proc):
     return windows()
 
 
-def owned(pid):
-    windows=[]
-    @ENUM
-    def add(h,_):
-        if U.IsWindowVisible(h) and identity(h)[0]==pid and identity(h)[2]!='THintWindow':
-            windows.append(Target(h,*identity(h),title(h)))
-        return 1
-    U.EnumWindows(add,0)
-    return windows
-
-def popup_probe(t, root, top, pt):
-    # Point inside FL's visible Insert 1 fader.
-    io=Windows()
-    xy=(pt.x+137,pt.y+259)
-    position=cursor()
-    fg=io.foreground()
-    if fg!=top:
-        raise RuntimeError('Invalid foreground')
-    before={i.hwnd for i in owned(t.pid)}
+def concurrent(t, root, editor, top, xy, end, name):
+    """Drive the disposable foreground editor while the background fader is moving."""
+    if os.environ.get('RUNNER_ENVIRONMENT')!='github-hosted':
+        raise RuntimeError('Guest test only')
     events=[]
+    for evt,what in [('<ButtonPress-1>','down'),('<B1-Motion>','move'),('<ButtonRelease-1>','up')]:
+        editor.bind(evt,lambda e,key=what:events.append((key,e.x_root,e.y_root,time.monotonic())))
+    root.update()
+    y=260
+    xs=range(310,703,4)
+    for x in xs:
+        if U.GetAncestor(U.WindowFromPoint(P(x,y)),2)!=top:
+            raise RuntimeError("Editor missing")
+    U.SetCursorPos(xs[0],y)
+    time.sleep(.1)
+    root.update()
+    if cursor()!=(xs[0],y) or U.GetForegroundWindow()!=top:
+        raise RuntimeError('Editor not active')
+    io=Windows()
+    p=Pointer(io,t,fl_enabled=True,visible_menu=True)
+    frame,_,png=p.capture()
+    (out/(name+'-before.png')).write_bytes(png)
+    report={'samples':0, 'changed_foreground':False, 'off_path':0}
     done=threading.Event()
     def watch():
-        while not done.wait(.004):
-            events.append([cursor(),io.foreground()==fg])
+        while not done.is_set():
+            a,b=cursor()
+            report['samples']+=1
+            report['changed_foreground'] |= io.foreground()!=top
+            report['off_path']+=int(b!=y or not xs[0]<=a<=xs[-1])
+            done.wait(.003)
+    def act():
+        try:
+            p.fl(frame,'volume',x=xy[0],y=xy[1],track='Insert 2',db=-6)
+            report['sent']=True
+        except Exception as e:
+            report['error']=str(e)
     monitor=threading.Thread(target=watch,daemon=True)
+    worker=threading.Thread(target=act,daemon=True)
     monitor.start()
-    def shot(label):
-        popups=[w for w in owned(t.pid) if w.hwnd not in before]
-        for i,m in enumerate(popups[:4]):
-            describe(m,label+str(i))
-        print('popup check',label,'foreground stable',io.foreground()==fg, 'cursor',cursor())
-        return popups
+    U.mouse_event(2,0,0,0,0)
     try:
-        io.check(t)
-        dst=io.hit(t,xy)
-        from win32 import relative
-        q=relative(t.hwnd,dst.hwnd,xy)
-        lp=(q.y<<16)|q.x
-        io.post(t,dst,'move',xy,False)
-        time.sleep(.12)
-        U.PostMessageW(dst.hwnd,0x204,2,lp)
-        time.sleep(.06)
-        U.PostMessageW(dst.hwnd,0x205,0,lp)
-        time.sleep(.5)
-        menu=shot('context')
-        if menu:
-            item=menu[0]
-            api(U,'GetWindowLongW',c.c_long,H,I)
-            print('TOPMOST',U.GetWindowLongW(item.hwnd,-20)&8)
-            # On this empty guest project only, use the menu shortcut if present.
-            if item.kind=='TQuickPopupMenuWindow':
-                U.PostMessageW(item.hwnd,0x100,ord('T'),0x140001)
-                U.PostMessageW(item.hwnd,0x102,ord('t'),0x140001)
-                U.PostMessageW(item.hwnd,0x101,ord('T'),0xc0140001)
-                time.sleep(.5)
-                after=shot('edit')
-                form=next((v for v in after if v.kind=='TNameEditForm' and v.title=='Value for Insert 1 - Volume'),None)
-                if form:
-                    edit=next(v for v in children(form.hwnd) if identity(v)[2]=='TQuickEdit')
-                    for ch in '-6.0':
-                        U.PostMessageW(edit,0x102,ord(ch),1)
-                        time.sleep(.03)
-                    time.sleep(.25)
-                    describe(form,'number')
-                    U.PostMessageW(edit,0x100,0x0d,0x1c0001)
-                    U.PostMessageW(edit,0x101,0x0d,0xc01c0001)
-                    time.sleep(.35)
-                    if U.IsWindowVisible(form.hwnd):
-                        U.PostMessageW(form.hwnd,0x100,0x0d,0x1c0001)
-                        U.PostMessageW(form.hwnd,0x101,0x0d,0xc01c0001)
-                        time.sleep(.5)
-                    shot('after-enter')
-                for target in after:
-                    if not U.IsWindowVisible(target.hwnd): continue
-                    U.PostMessageW(target.hwnd,0x100,0x1b,0x10001)
-                    U.PostMessageW(target.hwnd,0x101,0x1b,0xc0010001)
-        time.sleep(.25)
-        describe(t,'menu-after')
+        for i,x in enumerate(xs):
+            root.update()
+            if io.foreground()!=top:
+                p.stop()
+                break
+            if i==7:
+                worker.start()
+            U.SetCursorPos(x,y)
+            time.sleep(.015)
     finally:
-        done.set()
-        monitor.join()
-    print('result menu',len(events),'displaced',sum(1 for pos,_ in events if pos!=position),
-          'changed fg',sum(1 for _,ok in events if not ok))
+        U.mouse_event(4,0,0,0,0)
+    if worker.ident:
+        worker.join(3)
+    for _ in range(20):
+        root.update()
+        time.sleep(.02)
+    done.set()
+    monitor.join()
+    report['down'] = sum(1 for a,*_ in events if a=='down')
+    report['up'] = sum(1 for a,*_ in events if a=='up')
+    report['moves'] = sum(1 for a,*_ in events if a=='move')
+    report['full_path'] = (bool(events) and events[0][:3]==('down',xs[0],y)
+                           and events[-1][:3]==('up',xs[-1],y)
+                           and all(ev[2]==y for ev in events))
+    print('result',name,ascii(report))
+    (out/(name+'.json')).write_text(json.dumps(report,indent=2))
+    describe(t,name+'-after')
+    return report
 
 
 def test_mixer(t):
@@ -292,9 +283,19 @@ def test_mixer(t):
           U.GetAncestor(U.WindowFromPoint(P(x+83,y+259)),2)==top)
     try:
         U.SetCursorPos(720,200)
-        time.sleep(.2)
+        time.sleep(.25)
         root.update()
-        popup_probe(t,root,top,pt)
+        for name,xy in [('step',(597,144)),('resetstep',(597,144)),
+                        ('view-playlist',(320,60)),('view-piano_roll',(385,60)),
+                        ('view-rack',(352,60)),('view-mixer',(450,60)),
+                        ('volume',(pt.x+137,pt.y+259))]:
+            if U.GetForegroundWindow()!=top:
+                print('editor no longer active')
+                break
+            measure(t,xy,None,name)
+            root.update()
+        if U.GetForegroundWindow()==top:
+            concurrent(t, root, editor, top, (pt.x+181,pt.y+259), None, 'simultaneous')
     finally:
         root.destroy()
 
@@ -323,9 +324,25 @@ def main():
     for t in items:
         if t.kind=="TFruityLoopsMainForm" and U.IsWindowEnabled(t.hwnd) and len(items)==1:
             test_mixer(t)
-    if not (out/'menu-after.png').exists():
+    if not (out/'volume.json').exists() or not (out/'simultaneous-after.png').exists():
         raise SystemExit("Incomplete GUI experiment. Inspect the captured FL windows.")
+
+
+def verify():
+    from fl_controls import locate
+    for name in ('step','resetstep','view-mixer','view-rack','view-playlist','view-piano_roll','volume','simultaneous'):
+        data=json.loads((out/(name+'.json')).read_text())
+        assert data.get('sent') and not data['changed_foreground'], data
+        assert not data.get('max_cursor_displacement_px',0), data
+        if name=='simultaneous':
+            assert not data['off_path'] and data['full_path'] and data['down']==data['up']==1 and data['moves']>40, data
+    for name,x in [('volume',526),('simultaneous',570)]:
+        for stage,y in [('before',455),('after',493)]:
+            frame=(out/(name+'-'+stage+'.png')).read_bytes()
+            assert locate(frame,(1024,728),(x,y),True)==(x,y)
+    print('PASS: real FL mixer moved both faders to the expected -6 dB position with no observed pointer or focus interference')
 
 
 if __name__ == "__main__":
     main()
+    verify()
