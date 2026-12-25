@@ -143,7 +143,7 @@ def guest_mouse(t, xy, end=None):
 
 def prepare(proc):
     def windows():
-        return [t for t in choices() if t.pid==proc.pid]
+        return [t for t in choices() if t.pid==proc.pid and t.kind!="THintWindow"]
     for _ in range(8):
         time.sleep(.7)
         for t in windows():
@@ -205,12 +205,19 @@ def test_mixer(t):
     print("editor in foreground",U.GetForegroundWindow()==top,"covering mixer",
           U.GetAncestor(U.WindowFromPoint(P(x+83,y+259)),2)==top)
     try:
-        if U.GetForegroundWindow()==top:
-            measure(t,xy,end,'fader')
+        for label,start,finish in [('fader',xy,end),('mute',mute,None),('repeat',xy,end)]:
+            editor.focus_force()
+            U.SetForegroundWindow(top)
             root.update()
-            if U.GetForegroundWindow()==top:
-                measure(t,mute,name='mute')
+            if U.GetForegroundWindow()!=top:
+                guest_mouse(Target(top,*identity(top),'editor'),(36,36))
                 root.update()
+            time.sleep(.35)
+            if U.GetForegroundWindow()==top:
+                measure(t,start,finish,label)
+            else:
+                print('No focus on editor',label)
+            root.update()
     finally:
         root.destroy()
     # Foreground baseline. Re-select FL, take fresh pictures and drag the real cursor.
@@ -242,12 +249,12 @@ def main():
     items=prepare(proc)
     for k,t in enumerate(items[:8]):
         describe(t, "fl-%02d" % k)
-    if not items:
-        print("No eligible FL window; did not interact.")
-        return
+
     for t in items:
         if t.kind=="TFruityLoopsMainForm" and U.IsWindowEnabled(t.hwnd) and len(items)==1:
             test_mixer(t)
+    if not (out/'fader.json').exists() or not (out/'control-after.png').exists():
+        raise SystemExit("Incomplete GUI experiment. Inspect the captured FL windows.")
 
 
 if __name__ == "__main__":
