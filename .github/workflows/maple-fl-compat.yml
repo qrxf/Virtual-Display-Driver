@@ -1,0 +1,59 @@
+name: MaplePointer FL Studio compatibility
+on:
+  push:
+    branches: ['test/fl-studio']
+    paths:
+      - 'MaplePointer/tests/fl/**'
+      - '.github/workflows/maple-fl-compat.yml'
+permissions:
+  contents: read
+jobs:
+  trial:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    defaults:
+      run:
+        working-directory: MaplePointer
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          persist-credentials: false
+          sparse-checkout: MaplePointer
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Install Image-Line's trial in this temporary Windows VM
+        shell: pwsh
+        run: |
+          $dest = Join-Path $env:RUNNER_TEMP "flstudio-setup.exe"
+          $urls = @("https://support.image-line.com/redirect/flstudio_win_installer", "https://install.image-line.com/flstudio/flstudio_win64_25.1.3.4922.exe")
+          $ready = $false
+          foreach ($url in $urls) {
+            curl.exe -fLsS --proto "=https" --max-time 200 -o $dest $url
+            if ($LASTEXITCODE -ne 0) { continue }
+            $auth = Get-AuthenticodeSignature $dest
+            Write-Host "Installer" $auth.Status $auth.SignerCertificate.Subject
+            if ($auth.Status -eq 'Valid' -and $auth.SignerCertificate.Subject -match 'Image[ -]?Line') {
+              $ready = $true
+              break
+            }
+          }
+          if (-not $ready) { throw "Official signed installer unavailable." }
+          $setup = Start-Process -FilePath $dest -ArgumentList '/S' -PassThru
+          if (-not $setup.WaitForExit(300000)) { throw 'Setup timed out' }
+          Write-Host "Setup exit" $setup.ExitCode
+          $fl = Get-ChildItem "$env:ProgramFiles\Image-Line\FL Studio*\FL64.exe" | Select-Object -First 1
+          if (-not $fl) { throw 'FL64.exe was not installed' }
+          Write-Host "FL Studio" $fl.VersionInfo.ProductVersion
+          "FL_APP=$($fl.FullName)" >> $env:GITHUB_ENV
+      - name: Run the trial-only GUI probe
+        run: python -u tests/fl/probe.py
+        timeout-minutes: 3
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: FL-compatibility
+          path: MaplePointer/evidence/
+          if-no-files-found: ignore
+          retention-days: 2
