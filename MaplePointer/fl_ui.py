@@ -11,11 +11,11 @@ dwm = c.WinDLL("dwmapi")
 api(dwm, "DwmGetWindowAttribute", c.c_long, H, w.DWORD, c.c_void_p, w.DWORD)
 
 
-def hidden_by_shell(t):
-    # DWMWA_CLOAKED / DWM_CLOAKED_SHELL. An error must not enable visible menus.
+def hidden_by_shell(t, popup=False):
+    # A popup may inherit the cloak of its shell-hidden owner. Fail closed on error.
     flags = w.DWORD()
     return (dwm.DwmGetWindowAttribute(t.hwnd, 14, c.byref(flags), c.sizeof(flags)) == 0
-            and bool(flags.value & 2))
+            and bool(flags.value & (6 if popup else 2)))
 
 
 def windows(t, parent=None):
@@ -105,7 +105,6 @@ def enter_db(t, dst, xy, value, track, guard, allow_visible):
         raise Stopped("菜单可能在当前桌面显示。请将 FL 移到其他虚拟桌面，或在本地明确允许弹窗。")
     previous = {v.hwnd for v in windows(t)}
     menu = form = None
-    submitted = False
     try:
         guard()
         pt = relative(t.hwnd, dst.hwnd, xy)
@@ -121,7 +120,7 @@ def enter_db(t, dst, xy, value, track, guard, allow_visible):
         menu = find_popup(t, previous, 'TQuickPopupMenuWindow', guard)
         time.sleep(.08)
         guard()
-        if not allow_visible and not hidden_by_shell(menu):
+        if not allow_visible and not hidden_by_shell(menu, popup=True):
             raise Stopped("FL 菜单可能可见，停止本次操作")
         if not U.IsWindowVisible(menu.hwnd) or not U.IsWindowEnabled(menu.hwnd):
             raise Stopped("FL 菜单已变化")
@@ -129,7 +128,7 @@ def enter_db(t, dst, xy, value, track, guard, allow_visible):
         form = find_popup(t, previous, 'TNameEditForm', guard)
         time.sleep(.08)
         guard()
-        if not allow_visible and not hidden_by_shell(form):
+        if not allow_visible and not hidden_by_shell(form, popup=True):
             raise Stopped("数值输入框可能可见，操作已中止")
         expected = "Value for " + track + " - Volume"
         if title(form.hwnd) != expected:
@@ -141,6 +140,8 @@ def enter_db(t, dst, xy, value, track, guard, allow_visible):
 
         def verify():
             guard()
+            if not allow_visible and not hidden_by_shell(form, popup=True):
+                raise Stopped("音量输入框已显示，请检查 FL")
             if (not same(form) or not same(edit) or not U.IsWindowVisible(edit.hwnd)
                     or not U.IsWindowEnabled(edit.hwnd) or title(form.hwnd) != expected
                     or U.GetAncestor(edit.hwnd, 2) != form.hwnd):
@@ -152,7 +153,6 @@ def enter_db(t, dst, xy, value, track, guard, allow_visible):
         time.sleep(.08)
         verify()
         key(edit, 13, 0x1c)
-        submitted = True
         time.sleep(.3)
         if U.IsWindowVisible(form.hwnd):
             raise Stopped("FL 未确认数值，请查看窗口")

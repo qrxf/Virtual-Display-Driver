@@ -205,6 +205,8 @@ class Windows:
 
         def guard():
             fl_ui.unchanged(t, before, size, pointer.stopped, allow_modal=(action == 'volume'))
+            if action == 'volume' and not pointer.visible_menu and not fl_ui.hidden_by_shell(t):
+                raise Stopped("FL 未被系统隐藏，已阻止音量菜单。可在其他桌面尝试或在本地允许弹窗。")
 
         guard()
         if action == 'view':

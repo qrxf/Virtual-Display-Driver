@@ -129,6 +129,7 @@ class Pointer:
             if not self.frame or self.frame[0] != frame or self.clock() >= self.frame[2]:
                 raise Stopped("截图已失效，请重新截图")
             if self.pointer_blocked:
+                self.fl_frame = None
                 self.frame = None
                 raise Stopped("FL Studio 可能移动系统鼠标，已拦截指针操作。请勿改用全局鼠标。")
             size = self.frame[1]

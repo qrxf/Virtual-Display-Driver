@@ -65,7 +65,7 @@ def cursor():
 def measure(t, xy, end=None, name='measurement'):
     """Exercise the unmodified public pointer API. Sample focus and cursor independently."""
     io = Windows()
-    ptr = Pointer(io, t, fl_enabled=True, visible_menu=True)
+    ptr = Pointer(io, t, fl_enabled=True, visible_menu=name not in ("volume-default", "volume-desktop"))
     fg, mouse = io.foreground(), cursor()
     print("start", name, "target", t.kind, "foreground", identity(fg)[2], "cursor", mouse)
     if not fg or identity(fg)[0] == t.pid:
@@ -90,7 +90,7 @@ def measure(t, xy, end=None, name='measurement'):
         if name.startswith("view"):
             ptr.fl(token,'view',view=name[5:])
         elif name.startswith("volume"):
-            ptr.fl(token,'volume',x=xy[0],y=xy[1],track='Insert 1',db=-6)
+            ptr.fl(token,'volume',x=xy[0],y=xy[1],track='Insert 3' if name=='volume-desktop' else 'Insert 1',db=-6)
         elif end is None:
             ptr.act(token,"click",*xy)
         else:
@@ -288,6 +288,7 @@ def test_mixer(t):
         for name,xy in [('step',(597,144)),('resetstep',(597,144)),
                         ('view-playlist',(320,60)),('view-piano_roll',(385,60)),
                         ('view-rack',(352,60)),('view-mixer',(450,60)),
+                        ('volume-default',(pt.x+137,pt.y+259)),
                         ('volume',(pt.x+137,pt.y+259))]:
             if U.GetForegroundWindow()!=top:
                 print('editor no longer active')
@@ -296,6 +297,54 @@ def test_mixer(t):
             root.update()
         if U.GetForegroundWindow()==top:
             concurrent(t, root, editor, top, (pt.x+181,pt.y+259), None, 'simultaneous')
+    finally:
+        root.destroy()
+
+
+def second_desktop(t):
+    """Try Windows' normal new-desktop shortcut only on the disposable test VM."""
+    if os.environ.get("RUNNER_ENVIRONMENT")!="github-hosted" or not U.GetShellWindow():
+        print("SKIP: no Windows Shell for virtual desktops")
+        return
+    from fl_ui import hidden_by_shell
+    import tkinter as tk
+    if hidden_by_shell(t):
+        return
+    U.SetForegroundWindow(t.hwnd)
+    time.sleep(.4)
+    if U.GetForegroundWindow()!=t.hwnd:
+        print("SKIP: FL was not active at setup")
+        return
+    api(U,'keybd_event',None,c.c_ubyte,c.c_ubyte,w.DWORD,c.c_size_t)
+    for vk in (0x5b,0x11,0x44):
+        U.keybd_event(vk,0,0,0)
+    for vk in (0x44,0x11,0x5b):
+        U.keybd_event(vk,0,2,0)
+    time.sleep(2)
+    if not hidden_by_shell(t):
+        print('SKIP: Windows shell did not cloak FL on a second desktop')
+        return
+    print('Confirmed shell cloak for FL')
+    root=tk.Tk()
+    editor=tk.Text(root)
+    editor.pack()
+    root.update()
+    editor.focus_force()
+    root.update()
+    top=U.GetAncestor(root.winfo_id(),2)
+    U.SetForegroundWindow(top)
+    root.update()
+    time.sleep(.35)
+    try:
+        if U.GetForegroundWindow()==top and hidden_by_shell(t):
+            result=measure(t,(614,455),name="volume-desktop")
+            from fl_controls import locate
+            if result:
+                png=(out/'volume-desktop-after.png').read_bytes()
+                assert locate(png,(1024,728),(614,493),True)==(614,493)
+                print('PASS: FL volume change on inactive virtual desktop')
+            else:
+                print('FAIL: hidden desktop value entry did not complete')
     finally:
         root.destroy()
 
@@ -324,12 +373,16 @@ def main():
     for t in items:
         if t.kind=="TFruityLoopsMainForm" and U.IsWindowEnabled(t.hwnd) and len(items)==1:
             test_mixer(t)
+            second_desktop(t)
     if not (out/'volume.json').exists() or not (out/'simultaneous-after.png').exists():
         raise SystemExit("Incomplete GUI experiment. Inspect the captured FL windows.")
 
 
 def verify():
     from fl_controls import locate
+    blocked=json.loads((out/'volume-default.json').read_text())
+    assert 'error' in blocked and not blocked['changed_foreground'] and blocked['max_cursor_displacement_px']==0, blocked
+    print('PASS: default protection blocked the visible menu')
     for name in ('step','resetstep','view-mixer','view-rack','view-playlist','view-piano_roll','volume','simultaneous'):
         data=json.loads((out/(name+'.json')).read_text())
         assert data.get('sent') and not data['changed_foreground'], data
