@@ -87,7 +87,17 @@ def measure(t, xy, end=None, name='measurement'):
         token, size, image = ptr.capture()
         (out/(name+'-before.png')).write_bytes(image)
         print("hit", io.hit(t, xy).kind, xy, end, size)
-        if end is None:
+        if name.startswith('wheel'):
+            dest = io.hit(t,xy) if name=='wheel-child' else t
+            ptr.act(token,'move',*xy)
+            point = P(*xy)
+            U.ClientToScreen(t.hwnd,c.byref(point))
+            for _ in range(6):
+                io.check(t)
+                if not U.PostMessageW(dest.hwnd,0x20A,(-120 & 65535)<<16, (point.y<<16)|point.x):
+                    raise c.WinError()
+                time.sleep(.08)
+        elif end is None:
             ptr.act(token,"click",*xy)
         else:
             ptr.act(token,"drag",*xy,*end,duration_ms=930)
@@ -172,6 +182,29 @@ def prepare(proc):
     return windows()
 
 
+def inspect_settings(t):
+    # Use F10 only on the test process, after the editor and measurements close.
+    U.SetForegroundWindow(t.hwnd)
+    time.sleep(.5)
+    if U.GetForegroundWindow()!=t.hwnd:
+        return
+    U.PostMessageW(t.hwnd,0x100,0x79,0x440001)
+    U.PostMessageW(t.hwnd,0x101,0x79,0xc0440001)
+    time.sleep(1.0)
+    def snapshot(label):
+        for n,i in enumerate([a for a in choices() if a.pid==t.pid and a.kind!="THintWindow"]):
+            describe(i,label+str(n))
+    snapshot('settings')
+    forms=[h for h in children(t.hwnd) if "settings" in title(h).lower()]
+    if forms:
+        form=forms[0]
+        print('settings form',identity(form),rect(form))
+        x,y,wi,he=rect(form)
+        if wi>500 and he>420:
+            guest_mouse(t,(x+193,y+43))
+            snapshot('tab')
+
+
 def test_mixer(t):
     # Verify the known mixer layout from the stock trial's empty project.
     handles=[h for h in children(t.hwnd) if identity(h)[2]=='TFXForm' and title(h).startswith('Mixer')]
@@ -209,10 +242,10 @@ def test_mixer(t):
         # Choose distinct untouched strips. Only the system pointer's initial Y differs
         # between otherwise identical drag requests on Inserts 1 and 2.
         trials = [
-            ('fader', 137, 259, 54, 200),
-            ('below', 181, 259, 54, 575),
+            ('wheel-child', 137, 259, 54, 200),
+            ('wheel-root', 181, 259, 54, 575),
             ('mute', 215, 163, 0, 200),
-            ('master', 83, 259, 54, 575),
+            ('track', 225, 126, 0, 575),
         ]
         for label,offset,level,dy,cy in trials:
             start=(pt.x+offset,pt.y+level)
@@ -236,18 +269,7 @@ def test_mixer(t):
             root.update()
     finally:
         root.destroy()
-    # Foreground baseline. Re-select FL, take fresh pictures and drag the real cursor.
-    time.sleep(.4)
-    U.SetForegroundWindow(t.hwnd)
-    time.sleep(.4)
-    # Insert 3 has not been dragged, so its thumb is still at the original Y.
-    xy=(pt.x+225,pt.y+259)
-    end=(xy[0],xy[1]+54)
-    describe(t,'control-before')
-    print('control drag',guest_mouse(t,xy,end))
-    describe(t,'control-after')
-    print('control toggle',guest_mouse(t,(pt.x+215,pt.y+163)))
-    describe(t,'control-toggle')
+    inspect_settings(t)
 
 
 def main():
@@ -274,7 +296,7 @@ def main():
     for t in items:
         if t.kind=="TFruityLoopsMainForm" and U.IsWindowEnabled(t.hwnd) and len(items)==1:
             test_mixer(t)
-    if not (out/'fader.json').exists() or not (out/'control-after.png').exists():
+    if not (out/'wheel-child.json').exists() or not (out/'settings0.png').exists():
         raise SystemExit("Incomplete GUI experiment. Inspect the captured FL windows.")
 
 
