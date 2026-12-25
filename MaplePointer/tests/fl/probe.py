@@ -98,6 +98,9 @@ def measure(t, xy, end=None, name='measurement'):
         time.sleep(.55)
         done.set()
         worker.join()
+    stats['start_cursor']=mouse
+    stats['end_cursor']=cursor()
+    stats['requested']=[xy,end]
     if stats['samples']<3:
         raise RuntimeError('Incomplete observation')
     (out/(name+'.json')).write_text(json.dumps(stats,indent=2))
@@ -180,8 +183,6 @@ def test_mixer(t):
     pt=P(x,y)
     U.ScreenToClient(t.hwnd,c.byref(pt))
     xy=(pt.x+83,pt.y+259)
-    end=(xy[0],xy[1]+54)
-    mute=(pt.x+73,pt.y+163)
     panel=Windows().hit(t,xy)
     print("mixer",rect(mixer),"panel",panel.kind,rect(panel.hwnd))
     if height!=500 or panel.kind!='TVectorPanel' or rect(panel.hwnd)!=(x+7,y+28,88,465):
@@ -205,15 +206,30 @@ def test_mixer(t):
     print("editor in foreground",U.GetForegroundWindow()==top,"covering mixer",
           U.GetAncestor(U.WindowFromPoint(P(x+83,y+259)),2)==top)
     try:
-        for label,start,finish in [('fader',xy,end),('mute',mute,None),('repeat',xy,end)]:
+        # Choose distinct untouched strips. Only the system pointer's initial Y differs
+        # between otherwise identical drag requests on Inserts 1 and 2.
+        trials = [
+            ('fader', 137, 259, 54, 200),
+            ('below', 181, 259, 54, 575),
+            ('mute', 215, 163, 0, 200),
+            ('master', 83, 259, 54, 575),
+        ]
+        for label,offset,level,dy,cy in trials:
+            start=(pt.x+offset,pt.y+level)
+            finish=(start[0],start[1]+dy) if dy else None
             editor.focus_force()
             U.SetForegroundWindow(top)
             root.update()
             if U.GetForegroundWindow()!=top:
                 guest_mouse(Target(top,*identity(top),'editor'),(36,36))
                 root.update()
+            # Park the guest cursor over the foreground editor BEFORE sampling.
+            if U.GetAncestor(U.WindowFromPoint(P(720,cy)),2)!=top:
+                raise RuntimeError("Foreground control missing")
+            U.SetCursorPos(720,cy)
             time.sleep(.35)
-            if U.GetForegroundWindow()==top:
+            root.update()
+            if U.GetForegroundWindow()==top and cursor()==(720,cy):
                 measure(t,start,finish,label)
             else:
                 print('No focus on editor',label)
@@ -224,9 +240,14 @@ def test_mixer(t):
     time.sleep(.4)
     U.SetForegroundWindow(t.hwnd)
     time.sleep(.4)
+    # Insert 3 has not been dragged, so its thumb is still at the original Y.
+    xy=(pt.x+225,pt.y+259)
+    end=(xy[0],xy[1]+54)
     describe(t,'control-before')
     print('control drag',guest_mouse(t,xy,end))
     describe(t,'control-after')
+    print('control toggle',guest_mouse(t,(pt.x+215,pt.y+163)))
+    describe(t,'control-toggle')
 
 
 def main():
