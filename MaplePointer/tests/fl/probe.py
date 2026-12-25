@@ -87,14 +87,7 @@ def measure(t, xy, end=None, name='measurement'):
         token, size, image = ptr.capture()
         (out/(name+'-before.png')).write_bytes(image)
         print("hit", io.hit(t, xy).kind, xy, end, size)
-        if name.startswith("F"):
-            n=int(name[1])
-            scan=0x3a+n
-            io.check(t)
-            U.PostMessageW(t.hwnd,0x100,0x6f+n,(scan<<16)|1)
-            time.sleep(.04)
-            U.PostMessageW(t.hwnd,0x101,0x6f+n,(scan<<16)|0xc0000001)
-        elif end is None:
+        if end is None:
             ptr.act(token,"click",*xy)
         else:
             ptr.act(token,"drag",*xy,*end,duration_ms=930)
@@ -179,6 +172,91 @@ def prepare(proc):
     return windows()
 
 
+def owned(pid):
+    windows=[]
+    @ENUM
+    def add(h,_):
+        if U.IsWindowVisible(h) and identity(h)[0]==pid and identity(h)[2]!='THintWindow':
+            windows.append(Target(h,*identity(h),title(h)))
+        return 1
+    U.EnumWindows(add,0)
+    return windows
+
+def popup_probe(t, root, top, pt):
+    # Point inside FL's visible Insert 1 fader.
+    io=Windows()
+    xy=(pt.x+137,pt.y+259)
+    position=cursor()
+    fg=io.foreground()
+    if fg!=top:
+        raise RuntimeError('Invalid foreground')
+    before={i.hwnd for i in owned(t.pid)}
+    events=[]
+    done=threading.Event()
+    def watch():
+        while not done.wait(.004):
+            events.append([cursor(),io.foreground()==fg])
+    monitor=threading.Thread(target=watch,daemon=True)
+    monitor.start()
+    def shot(label):
+        popups=[w for w in owned(t.pid) if w.hwnd not in before]
+        for i,m in enumerate(popups[:4]):
+            describe(m,label+str(i))
+        print('popup check',label,'foreground stable',io.foreground()==fg, 'cursor',cursor())
+        return popups
+    try:
+        io.check(t)
+        dst=io.hit(t,xy)
+        from win32 import relative
+        q=relative(t.hwnd,dst.hwnd,xy)
+        lp=(q.y<<16)|q.x
+        io.post(t,dst,'move',xy,False)
+        time.sleep(.12)
+        U.PostMessageW(dst.hwnd,0x204,2,lp)
+        time.sleep(.06)
+        U.PostMessageW(dst.hwnd,0x205,0,lp)
+        time.sleep(.5)
+        menu=shot('context')
+        if menu:
+            item=menu[0]
+            api(U,'GetWindowLongW',c.c_long,H,I)
+            print('TOPMOST',U.GetWindowLongW(item.hwnd,-20)&8)
+            # On this empty guest project only, use the menu shortcut if present.
+            if item.kind=='TQuickPopupMenuWindow':
+                U.PostMessageW(item.hwnd,0x100,ord('T'),0x140001)
+                U.PostMessageW(item.hwnd,0x102,ord('t'),0x140001)
+                U.PostMessageW(item.hwnd,0x101,ord('T'),0xc0140001)
+                time.sleep(.5)
+                after=shot('edit')
+                form=next((v for v in after if v.kind=='TNameEditForm' and v.title=='Value for Insert 1 - Volume'),None)
+                if form:
+                    edit=next(v for v in children(form.hwnd) if identity(v)[2]=='TQuickEdit')
+                    for ch in '-6.0':
+                        U.PostMessageW(edit,0x102,ord(ch),1)
+                        time.sleep(.03)
+                    time.sleep(.25)
+                    describe(form,'number')
+                    U.PostMessageW(edit,0x100,0x0d,0x1c0001)
+                    U.PostMessageW(edit,0x101,0x0d,0xc01c0001)
+                    time.sleep(.35)
+                    if U.IsWindowVisible(form.hwnd):
+                        U.PostMessageW(form.hwnd,0x100,0x0d,0x1c0001)
+                        U.PostMessageW(form.hwnd,0x101,0x0d,0xc01c0001)
+                        time.sleep(.5)
+                    shot('after-enter')
+                for target in after:
+                    if not U.IsWindowVisible(target.hwnd): continue
+                    U.PostMessageW(target.hwnd,0x100,0x1b,0x10001)
+                    U.PostMessageW(target.hwnd,0x101,0x1b,0xc0010001)
+        time.sleep(.25)
+        describe(t,'menu-after')
+    finally:
+        done.set()
+        monitor.join()
+    print('result menu',len(events),'displaced',sum(1 for pos,_ in events if pos!=position),
+          'changed fg',sum(1 for _,ok in events if not ok))
+
+
 def test_mixer(t):
     # Verify the known mixer layout from the stock trial's empty project.
     handles=[h for h in children(t.hwnd) if identity(h)[2]=='TFXForm' and title(h).startswith('Mixer')]
@@ -216,16 +294,7 @@ def test_mixer(t):
         U.SetCursorPos(720,200)
         time.sleep(.2)
         root.update()
-        for name,p1,p2 in [
-                ('step', (597,144), None), ('resetstep',(597,144),None),
-                ('F9', (450,60), None), ('F5', (318,60),None),
-                ('F6',(352,60),None), ('F7',(385,60),None),
-                ('F6-again',(352,60),None), ('F9-again',(450,60),None)]:
-            if U.GetForegroundWindow()!=top:
-                print("editor no longer active")
-                break
-            measure(t,p1,p2,name)
-            root.update()
+        popup_probe(t,root,top,pt)
     finally:
         root.destroy()
 
@@ -254,7 +323,7 @@ def main():
     for t in items:
         if t.kind=="TFruityLoopsMainForm" and U.IsWindowEnabled(t.hwnd) and len(items)==1:
             test_mixer(t)
-    if not (out/'step-after.png').exists():
+    if not (out/'menu-after.png').exists():
         raise SystemExit("Incomplete GUI experiment. Inspect the captured FL windows.")
 
 
