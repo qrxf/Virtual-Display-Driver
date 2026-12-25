@@ -52,6 +52,176 @@ def describe(t, prefix):
                 break
 
 
+import threading
+import json
+
+def cursor():
+    pt = P()
+    if not U.GetCursorPos(c.byref(pt)):
+        raise RuntimeError("GetCursorPos failed")
+    return pt.x, pt.y
+
+
+def measure(t, xy, end=None, name='measurement'):
+    """Exercise the unmodified public pointer API. Sample focus and cursor independently."""
+    io = Windows()
+    ptr = Pointer(io,t)
+    fg, mouse = io.foreground(), cursor()
+    print("start", name, "target", t.kind, "foreground", identity(fg)[2], "cursor", mouse)
+    if not fg or identity(fg)[0] == t.pid:
+        print("blocked: target must be in the background")
+        return False
+    done = threading.Event()
+    stats = {'samples':0, 'max_cursor_displacement_px':0, 'changed_foreground':False}
+    def sample():
+        while True:
+            a,b=cursor()
+            stats['samples']+=1
+            stats['max_cursor_displacement_px']=max(stats['max_cursor_displacement_px'],abs(a-mouse[0]),abs(b-mouse[1]))
+            stats['changed_foreground'] |= io.foreground()!=fg
+            if done.wait(.004):
+                break
+    worker=threading.Thread(target=sample,daemon=True)
+    worker.start()
+    try:
+        token, size, image = ptr.capture()
+        (out/(name+'-before.png')).write_bytes(image)
+        print("hit", io.hit(t, xy).kind, xy, end, size)
+        if end is None:
+            ptr.act(token,"click",*xy)
+        else:
+            ptr.act(token,"drag",*xy,*end,duration_ms=930)
+        stats["sent"]=True
+    except Exception as exc:
+        stats["error"]=str(exc)
+    finally:
+        time.sleep(.55)
+        done.set()
+        worker.join()
+    if stats['samples']<3:
+        raise RuntimeError('Incomplete observation')
+    (out/(name+'.json')).write_text(json.dumps(stats,indent=2))
+    print("result",name,ascii(stats))
+    describe(t,name+"-after")
+    return not stats["changed_foreground"] and not stats["max_cursor_displacement_px"] and stats.get("sent", False)
+
+
+api(U, "WindowFromPoint", H, P)
+api(U, "SetCursorPos", I, I, I)
+api(U, "mouse_event", None, w.DWORD, w.DWORD, w.DWORD, w.DWORD, c.c_size_t)
+api(U, "SetForegroundWindow", I, H)
+
+
+def guest_mouse(t, xy, end=None):
+    """Real input for setup and the separate control experiment ONLY on this disposable desktop."""
+    if os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
+        raise RuntimeError("No local desktop input")
+    p = P(*xy)
+    if not U.ClientToScreen(t.hwnd,c.byref(p)):
+        return False
+    def on_target():
+        return (U.GetAncestor(U.WindowFromPoint(p),2)==t.hwnd and identity(t.hwnd)[0]==t.pid)
+    if not on_target() or not U.SetCursorPos(p.x,p.y):
+        return False
+    time.sleep(.18)
+    if not on_target() or cursor()!=(p.x,p.y):
+        return False
+    U.mouse_event(2,0,0,0,0)
+    try:
+        time.sleep(.1)
+        if end:
+            for i in range(1,41):
+                if U.GetForegroundWindow()!=t.hwnd:
+                    return False
+                U.SetCursorPos(p.x+round((end[0]-xy[0])*i/40),p.y+round((end[1]-xy[1])*i/40))
+                time.sleep(.02)
+    finally:
+        U.mouse_event(4,0,0,0,0)
+    time.sleep(.6)
+    return True
+
+
+def prepare(proc):
+    def windows():
+        return [t for t in choices() if t.pid==proc.pid]
+    for _ in range(8):
+        time.sleep(.7)
+        for t in windows():
+            if t.kind=="#32770" and t.title=="FL Studio ASIO Error":
+                U.PostMessageW(t.hwnd,0x10,0,0)
+            if t.kind=="TWelcomeWizard" and t.title.startswith("Welcome to FL Studio"):
+                U.SetForegroundWindow(t.hwnd)
+                time.sleep(.25)
+                module=next((h for h in children(t.hwnd) if identity(h)[2]=="TGDPRModule"),None)
+                if module:
+                    x,y,width,height=rect(module)
+                    a,b,*_=rect(t.hwnd)
+                    if (width,height)==(740,188):
+                        print("Decline usage data:",guest_mouse(t,(x-a+446,y-b+116)))
+                elif rect(t.hwnd)[2:]==(874,573):
+                    print("Dismiss welcome:",guest_mouse(t,(860,15)))
+                    if U.IsWindowVisible(t.hwnd):
+                        U.PostMessageW(t.hwnd,0x10,0,0)
+        main=next((t for t in windows() if t.kind=='TFruityLoopsMainForm'),None)
+        if main and U.IsWindowEnabled(main.hwnd) and len(windows())==1:
+            break
+    time.sleep(1.5)
+    return windows()
+
+
+def test_mixer(t):
+    # Verify the known mixer layout from the stock trial's empty project.
+    handles=[h for h in children(t.hwnd) if identity(h)[2]=='TFXForm' and title(h).startswith('Mixer')]
+    if len(handles)!=1:
+        print('No visible mixer')
+        return
+    mixer=handles[0]
+    x,y,width,height=rect(mixer)
+    pt=P(x,y)
+    U.ScreenToClient(t.hwnd,c.byref(pt))
+    xy=(pt.x+83,pt.y+259)
+    end=(xy[0],xy[1]+54)
+    mute=(pt.x+73,pt.y+163)
+    panel=Windows().hit(t,xy)
+    print("mixer",rect(mixer),"panel",panel.kind,rect(panel.hwnd))
+    if height!=500 or panel.kind!='TVectorPanel' or rect(panel.hwnd)!=(x+7,y+28,88,465):
+        print('Unrecognized layout')
+        return
+    # Create an independent foreground window that actually covers the fader.
+    import tkinter as tk
+    root=tk.Tk()
+    root.title("Foreground editor")
+    root.geometry('680x455+210+155')
+    editor=tk.Text(root)
+    editor.pack(fill='both',expand=True)
+    root.attributes('-topmost',True)
+    root.update()
+    editor.focus_force()
+    root.update()
+    top=U.GetAncestor(root.winfo_id(),2)
+    U.SetForegroundWindow(top)
+    root.update()
+    time.sleep(.35)
+    print("editor in foreground",U.GetForegroundWindow()==top,"covering mixer",
+          U.GetAncestor(U.WindowFromPoint(P(x+83,y+259)),2)==top)
+    try:
+        if U.GetForegroundWindow()==top:
+            measure(t,xy,end,'fader')
+            root.update()
+            if U.GetForegroundWindow()==top:
+                measure(t,mute,name='mute')
+                root.update()
+    finally:
+        root.destroy()
+    # Foreground baseline. Re-select FL, take fresh pictures and drag the real cursor.
+    time.sleep(.4)
+    U.SetForegroundWindow(t.hwnd)
+    time.sleep(.4)
+    describe(t,'control-before')
+    print('control drag',guest_mouse(t,xy,end))
+    describe(t,'control-after')
+
+
 def main():
     if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
         raise SystemExit("Only runs on GitHub-hosted Windows runners")
@@ -59,7 +229,7 @@ def main():
     proc = subprocess.Popen([str(app)], cwd=app.parent)
     print("FL process", proc.pid)
     last = None
-    for i in range(15):
+    for i in range(8):
         time.sleep(2)
         items = [t for t in choices() if t.pid == proc.pid]
         current = [(t.kind, t.title[:70]) for t in items]
@@ -69,12 +239,15 @@ def main():
         if proc.poll() is not None:
             print("Exit", proc.returncode)
             break
+    items=prepare(proc)
     for k,t in enumerate(items[:8]):
         describe(t, "fl-%02d" % k)
     if not items:
         print("No eligible FL window; did not interact.")
         return
-    print("Initial state observed. No mouse messages sent.")
+    for t in items:
+        if t.kind=="TFruityLoopsMainForm" and U.IsWindowEnabled(t.hwnd) and len(items)==1:
+            test_mixer(t)
 
 
 if __name__ == "__main__":
