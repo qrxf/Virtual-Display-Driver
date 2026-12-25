@@ -182,7 +182,7 @@ def owned(pid):
     U.EnumWindows(add,0)
     return windows
 
-def select_pencil(t):
+def select_touch(t):
     U.SetForegroundWindow(t.hwnd)
     time.sleep(.4)
     if U.GetForegroundWindow()!=t.hwnd:
@@ -224,11 +224,11 @@ def select_pencil(t):
     popup=next((m for m in menu if 38<rect(m.hwnd)[3]<135 and 80<=rect(m.hwnd)[2]<400),None)
     if popup:
         left,top,width,height=rect(popup.hwnd)
-        print('choose middle',popup.kind,guest_mouse(popup,(width//2,height//2)))
+        print('choose touch',popup.kind,guest_mouse(popup,(width//2,height-11)))
     else:
         # Only in the trial settings: navigate the three-option list.
         api(U,'keybd_event',None,c.c_ubyte,c.c_ubyte,w.DWORD,c.c_size_t)
-        for key in (0x24,0x28,0x0d):
+        for key in (0x24,0x28,0x28,0x0d):
             if identity(U.GetForegroundWindow())[0]!=t.pid:
                 break
             U.keybd_event(key,0,0,0)
@@ -406,7 +406,7 @@ def main():
 
     for t in items:
         if t.kind=="TFruityLoopsMainForm" and U.IsWindowEnabled(t.hwnd) and len(items)==1:
-            select_pencil(t)
+            select_touch(t)
             test_mixer(t)
     if not (out/'fader.json').exists() or not (out/'simultaneous-after.png').exists():
         raise SystemExit("Incomplete GUI experiment. Inspect the captured FL windows.")
