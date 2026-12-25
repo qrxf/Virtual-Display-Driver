@@ -182,137 +182,62 @@ def owned(pid):
     U.EnumWindows(add,0)
     return windows
 
-def select_touch(t):
-    U.SetForegroundWindow(t.hwnd)
-    time.sleep(.4)
-    if U.GetForegroundWindow()!=t.hwnd:
-        raise RuntimeError("FL not active")
-    U.PostMessageW(t.hwnd,0x100,0x79,0x440001)
-    U.PostMessageW(t.hwnd,0x101,0x79,0xc0440001)
-    time.sleep(1.2)
-    settings=next(w for w in owned(t.pid) if w.kind=='TMIDIForm')
-    if rect(settings.hwnd)[2]!=668:
-        raise RuntimeError("Unexpected scaling")
-    guest_mouse(settings,(145,47))
-    describe(settings,'general')
-    def panel(label):
-        return next((h for h in children(settings.hwnd) if identity(h)[2]=='TVectorPanel' and label==title(h)),None)
-    x,y,w,h=rect(settings.hwnd)
-    target=panel('Input') or panel('GUI input') or panel('GUI Input')
-    if not target or rect(target)[1]+80>y+h:
-        display=panel('Display')
-        if display:
-            a,b,width,height=rect(display)
-            guest_mouse(settings,(a-x+width-10,b-y+10))
-        else:
-            guest_mouse(settings,(627,90))
-        describe(settings,'compact')
-        target=panel('Input') or panel('GUI input') or panel('GUI Input')
-    if not target:
-        raise RuntimeError('Cannot locate general input panel')
-    a,b,width,height=rect(target)
-    if not (y+60 < b < y+h-55):
-        raise RuntimeError('Control outside settings')
-    before={v.hwnd for v in owned(t.pid)}
-    print('input panel',rect(target))
-    guest_mouse(settings,(a-x+118,b-y+39))
-    menu=[v for v in owned(t.pid) if v.hwnd not in before]
-    for i,item in enumerate(menu[:4]):
-        describe(item,'menu'+str(i))
-    if not menu:
-        describe(settings,'menu-inline')
-    popup=next((m for m in menu if 38<rect(m.hwnd)[3]<135 and 80<=rect(m.hwnd)[2]<400),None)
-    if popup:
-        left,top,width,height=rect(popup.hwnd)
-        print('choose touch',popup.kind,guest_mouse(popup,(width//2,height-11)))
-    else:
-        # Only in the trial settings: navigate the three-option list.
-        api(U,'keybd_event',None,c.c_ubyte,c.c_ubyte,w.DWORD,c.c_size_t)
-        for key in (0x24,0x28,0x28,0x0d):
-            if identity(U.GetForegroundWindow())[0]!=t.pid:
-                break
-            U.keybd_event(key,0,0,0)
-            U.keybd_event(key,0,2,0)
-            time.sleep(.14)
-    time.sleep(.45)
-    if U.IsWindowVisible(settings.hwnd):
-        describe(settings,'selected')
-        U.PostMessageW(settings.hwnd,0x10,0,0)
-    time.sleep(1.0)
-    if not U.IsWindowEnabled(t.hwnd):
-        raise RuntimeError('Still in preferences')
-
-
-def concurrent(t, root, editor, top, xy, end, name):
-    """Drive the disposable foreground editor while the background fader is moving."""
-    if os.environ.get('RUNNER_ENVIRONMENT')!='github-hosted':
-        raise RuntimeError('Guest test only')
-    events=[]
-    for evt,what in [('<ButtonPress-1>','down'),('<B1-Motion>','move'),('<ButtonRelease-1>','up')]:
-        editor.bind(evt,lambda e,key=what:events.append((key,e.x_root,e.y_root,time.monotonic())))
-    root.update()
-    y=260
-    xs=range(310,703,4)
-    for x in xs:
-        if U.GetAncestor(U.WindowFromPoint(P(x,y)),2)!=top:
-            raise RuntimeError("Editor missing")
-    U.SetCursorPos(xs[0],y)
-    time.sleep(.1)
-    root.update()
-    if cursor()!=(xs[0],y) or U.GetForegroundWindow()!=top:
-        raise RuntimeError('Editor not active')
+def popup_probe(t, root, top, pt):
+    # Point inside FL's visible Insert 1 fader.
     io=Windows()
-    p=Pointer(io,t)
-    frame,_,png=p.capture()
-    (out/(name+'-before.png')).write_bytes(png)
-    report={'samples':0, 'changed_foreground':False, 'off_path':0}
+    xy=(pt.x+137,pt.y+259)
+    position=cursor()
+    fg=io.foreground()
+    if fg!=top:
+        raise RuntimeError('Invalid foreground')
+    before={i.hwnd for i in owned(t.pid)}
+    events=[]
     done=threading.Event()
     def watch():
-        while not done.is_set():
-            a,b=cursor()
-            report['samples']+=1
-            report['changed_foreground'] |= io.foreground()!=top
-            report['off_path']+=int(b!=y or not xs[0]<=a<=xs[-1])
-            done.wait(.003)
-    def act():
-        try:
-            p.act(frame,'drag',*xy,*end,duration_ms=920)
-            report['sent']=True
-        except Exception as e:
-            report['error']=str(e)
+        while not done.wait(.004):
+            events.append([cursor(),io.foreground()==fg])
     monitor=threading.Thread(target=watch,daemon=True)
-    worker=threading.Thread(target=act,daemon=True)
     monitor.start()
-    U.mouse_event(2,0,0,0,0)
+    def shot(label):
+        popups=[w for w in owned(t.pid) if w.hwnd not in before]
+        for i,m in enumerate(popups[:4]):
+            describe(m,label+str(i))
+        print('popup check',label,'foreground stable',io.foreground()==fg, 'cursor',cursor())
+        return popups
     try:
-        for i,x in enumerate(xs):
-            root.update()
-            if io.foreground()!=top:
-                p.stop()
-                break
-            if i==7:
-                worker.start()
-            U.SetCursorPos(x,y)
-            time.sleep(.015)
+        io.check(t)
+        dst=io.hit(t,xy)
+        from win32 import relative
+        q=relative(t.hwnd,dst.hwnd,xy)
+        lp=(q.y<<16)|q.x
+        io.post(t,dst,'move',xy,False)
+        time.sleep(.12)
+        U.PostMessageW(dst.hwnd,0x204,2,lp)
+        time.sleep(.06)
+        U.PostMessageW(dst.hwnd,0x205,0,lp)
+        time.sleep(.5)
+        menu=shot('context')
+        if menu:
+            item=menu[0]
+            api(U,'GetWindowLongW',c.c_long,H,I)
+            print('TOPMOST',U.GetWindowLongW(item.hwnd,-20)&8)
+            # On this empty guest project only, use the menu shortcut if present.
+            if item.kind=='TQuickPopupMenuWindow':
+                U.PostMessageW(item.hwnd,0x100,ord('T'),0x140001)
+                U.PostMessageW(item.hwnd,0x102,ord('t'),0x140001)
+                U.PostMessageW(item.hwnd,0x101,ord('T'),0xc0140001)
+                time.sleep(.5)
+                after=shot('edit')
+                for target in after:
+                    U.PostMessageW(target.hwnd,0x100,0x1b,0x10001)
+                    U.PostMessageW(target.hwnd,0x101,0x1b,0xc0010001)
+        time.sleep(.25)
+        describe(t,'menu-after')
     finally:
-        U.mouse_event(4,0,0,0,0)
-    if worker.ident:
-        worker.join(3)
-    for _ in range(20):
-        root.update()
-        time.sleep(.02)
-    done.set()
-    monitor.join()
-    report['down'] = sum(1 for a,*_ in events if a=='down')
-    report['up'] = sum(1 for a,*_ in events if a=='up')
-    report['moves'] = sum(1 for a,*_ in events if a=='move')
-    report['full_path'] = (bool(events) and events[0][:3]==('down',xs[0],y)
-                           and events[-1][:3]==('up',xs[-1],y)
-                           and all(ev[2]==y for ev in events))
-    print('result',name,ascii(report))
-    (out/(name+'.json')).write_text(json.dumps(report,indent=2))
-    describe(t,name+'-after')
-    return report
+        done.set()
+        monitor.join()
+    print('result menu',len(events),'displaced',sum(1 for pos,_ in events if pos!=position),
+          'changed fg',sum(1 for _,ok in events if not ok))
 
 
 def test_mixer(t):
@@ -349,36 +274,10 @@ def test_mixer(t):
     print("editor in foreground",U.GetForegroundWindow()==top,"covering mixer",
           U.GetAncestor(U.WindowFromPoint(P(x+83,y+259)),2)==top)
     try:
-        # Choose distinct untouched strips. Only the system pointer's initial Y differs
-        # between otherwise identical drag requests on Inserts 1 and 2.
-        trials = [
-            ('fader', 137, 259, 54, 200),
-            ('below', 181, 259, 54, 575),
-            ('mute', 215, 163, 0, 200),
-            ('master', 83, 259, 54, 575),
-        ]
-        for label,offset,level,dy,cy in trials:
-            start=(pt.x+offset,pt.y+level)
-            finish=(start[0],start[1]+dy) if dy else None
-            editor.focus_force()
-            U.SetForegroundWindow(top)
-            root.update()
-            if U.GetForegroundWindow()!=top:
-                guest_mouse(Target(top,*identity(top),'editor'),(36,36))
-                root.update()
-            # Park the guest cursor over the foreground editor BEFORE sampling.
-            if U.GetAncestor(U.WindowFromPoint(P(720,cy)),2)!=top:
-                raise RuntimeError("Foreground control missing")
-            U.SetCursorPos(720,cy)
-            time.sleep(.35)
-            root.update()
-            if U.GetForegroundWindow()==top and cursor()==(720,cy):
-                measure(t,start,finish,label)
-            else:
-                print('No focus on editor',label)
-            root.update()
-        if U.GetForegroundWindow()==top:
-            concurrent(t, root, editor, top, (pt.x+225,pt.y+259), (pt.x+225,pt.y+313), 'simultaneous')
+        U.SetCursorPos(720,200)
+        time.sleep(.2)
+        root.update()
+        popup_probe(t,root,top,pt)
     finally:
         root.destroy()
 
@@ -406,9 +305,8 @@ def main():
 
     for t in items:
         if t.kind=="TFruityLoopsMainForm" and U.IsWindowEnabled(t.hwnd) and len(items)==1:
-            select_touch(t)
             test_mixer(t)
-    if not (out/'fader.json').exists() or not (out/'simultaneous-after.png').exists():
+    if not (out/'menu-after.png').exists():
         raise SystemExit("Incomplete GUI experiment. Inspect the captured FL windows.")
 
 
